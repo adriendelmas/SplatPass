@@ -43,17 +43,19 @@ def settle(
     cameras: Cameras,
     splats: Splats,
     moving: Tensor,
+    beside: Tensor | None = None,
     steps: int = STEPS,
 ) -> Splats:
     """Put the moving splats near the still scene around them.
 
-    Splats that touch them and stick out of the scene behind are settled with them.
+    Splats that touch them and float in front of the scene behind are settled with them.
 
     Args:
         frames: Height x width x 3 arrays of 16 bit RGB, one per camera, in order.
         cameras: From the solve, on the device of the splats.
         splats: From the training.
         moving: One boolean per splat, from the motion step.
+        beside: One boolean per splat: the slow ones of the motion step, taken where they float.
         steps: Training steps of the moved splats.
 
     Returns:
@@ -63,7 +65,11 @@ def settle(
         return splats
     compile_gsplat(cache_folder())
     with torch.no_grad():
-        moving = moving | _stragglers(cameras, splats, moving)
+        if beside is not None:
+            moving = moving | (beside & _floating(cameras, splats, moving | beside, 9))
+        reach = max(9, cameras.width // 60) | 1
+        moving = moving | (~moving & _floating(cameras, splats, moving, reach))
+        log.info("settle: %d splats are settled", int(moving.sum()))
     still, loose = _take(splats, ~moving), _take(splats, moving)
     images = torch.from_numpy(np.stack([(frame >> 8).astype(np.uint8) for frame in frames]))
     with torch.no_grad():
@@ -74,15 +80,14 @@ def settle(
     return _refine(images, cameras, still, loose, anchor, steps)
 
 
-def _stragglers(cameras: Cameras, splats: Splats, moving: Tensor) -> Tensor:
-    """Splats not found moving, but touching what moves and floating in front of the scene behind.
+def _floating(cameras: Cameras, splats: Splats, moving: Tensor, reach: int) -> Tensor:
+    """Splats in or near the moving areas that float in front of the scene behind.
 
-    Slow dust leaves such lumps. A splat is taken when it floats in most of the frames that see it
-    next to a moving area.
+    Slow dust leaves such lumps. A splat floats when it does so in most of the frames that see it
+    within `reach` pixels of a moving area, the moving splats themselves not counting as scene.
     """
     still = _take(splats, ~moving)
     flags = moving.to(splats.means)[:, None]
-    reach = max(9, cameras.width // 60) | 1
     near = torch.zeros(len(splats), device=moving.device)
     floating = torch.zeros_like(near)
     for frame in range(0, len(cameras), max(1, len(cameras) // 32)):
@@ -97,9 +102,7 @@ def _stragglers(cameras: Cameras, splats: Splats, moving: Tensor) -> Tensor:
         seen &= ~known[row, column]
         near += seen
         floating += seen & (depth < carried[row, column] * (1 - 2 * BAND))
-    found = ~moving & (floating > near / 2)
-    log.info("settle: %d more splats float beside what moves", int(found.sum()))
-    return found
+    return floating > near / 2
 
 
 def _carried(

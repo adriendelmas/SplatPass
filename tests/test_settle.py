@@ -66,7 +66,7 @@ def test_lumps_are_laid_back_on_the_scene() -> None:
     random = torch.Generator().manual_seed(0)
     points = seen[torch.randperm(len(seen), generator=random)[:4000]].cuda()
     splats = train.train(images, cameras, points, steps=2000)
-    moving = motion.find_moving(images, cameras, splats)
+    moving, beside = motion.find_moving(images, cameras, splats)
     # Make lumps, as dust does: pull what moves a fifth of the way towards the middle camera.
     eye = cameras.center[12].to(splats.means)
     lumps = torch.where(moving[:, None], eye + (splats.means - eye) * 0.8, splats.means)
@@ -74,13 +74,13 @@ def test_lumps_are_laid_back_on_the_scene() -> None:
     splats = Splats(lumps, splats.quats, splats.scales, splats.opacities, splats.colors)
     # Part of the lumps is not reported, as when dust is too slow to be seen moving.
     missed = moving & (torch.rand(len(splats), device="cuda") < 0.2)
-    found = settle._stragglers(cameras, splats, moving & ~missed)
+    found = ~(moving & ~missed) & settle._floating(cameras, splats, moving & ~missed, 9)
     caught, others = int((found & missed).sum()), int((found & ~moving).sum())
     print(f"stragglers: {caught} of {int(missed.sum())} missed, {others} others")
     assert (found & missed).sum() > 0.8 * missed.sum()
     # The training is not the same from run to run on a GPU: 35 to 170 of 7000 have been seen.
     assert (found & ~moving).sum() < 0.05 * len(splats)
-    settled = settle.settle(images, cameras, splats, moving & ~missed, steps=1000)
+    settled = settle.settle(images, cameras, splats, moving & ~missed, beside, steps=1000)
 
     frame = 8
     local = (shot.positions[frame] * SCALE - cameras.center[frame]) @ cameras.rotation[frame].T

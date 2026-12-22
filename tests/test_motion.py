@@ -28,6 +28,21 @@ def test_two_equal_pictures_have_no_flow() -> None:
     assert motion._flow(_noise(0), _noise(0)).abs().max() < 1e-4
 
 
+def test_a_slow_area_counts_only_where_it_touches_a_fast_one() -> None:
+    y, x = torch.meshgrid(torch.arange(100), torch.arange(200), indexing="ij")
+    disk = (x - 50) ** 2 + (y - 50) ** 2
+    fast = disk < 15**2
+    fast[80:82, 150:152] = True  # a few pixels of noise, in a slow area of its own
+    slow = fast | (disk < 30**2)
+    slow[10:30, 150:180] = True
+    slow[70:90, 140:170] = True
+    # A long thin arm of the plume, that winds: joined all the same.
+    slow[5, 40:120] = slow[5:25, 40] = True
+    area = motion._joined_to_fast(slow, fast, 50)
+    assert torch.equal(area[:, :130], slow[:, :130])
+    assert not area[:, 130:].any()
+
+
 def _find(still: bool) -> tuple[float, float]:
     """Share of the moving pixels that are marked, and share of the still pixels."""
     shot = make_shot(width=640, height=360, frames=24, device="cuda", still=still)
@@ -37,7 +52,7 @@ def _find(still: bool) -> tuple[float, float]:
     random = torch.Generator().manual_seed(0)
     points = seen[torch.randperm(len(seen), generator=random)[:4000]].cuda()
     splats = train.train(images, cameras, points, steps=2000)
-    moving = motion.find_moving(images, cameras, splats)
+    moving = motion.find_moving(images, cameras, splats)[0]
     frame = 12
     flags = moving.float()[:, None].repeat(1, 3)
     marked = render.draw(splats, cameras, frame, flags)[0][..., 0] > 0.5
