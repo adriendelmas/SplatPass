@@ -191,34 +191,6 @@ def _point_starts(tracks: Tracks, points: int) -> Tensor:
     return torch.searchsorted(tracks.point.contiguous(), numbers)
 
 
-def focal_uncertainty(state: State, tracks: Tracks, scale: float, noise: float) -> float:
-    """Standard deviation of the focal length of a solution, as a share of the focal length.
-
-    A shot can fit its tracks well and still not tell the lens: a camera that travels without
-    turning does so. Only the shape of the fit around the solution shows it.
-
-    Args:
-        state: Solution of `adjust`.
-        tracks: The tracks `adjust` returned with it, sorted by point.
-        scale: Error in pixels above which a sighting loses weight.
-        noise: Standard deviation of a sighting, in pixels.
-    """
-    normal = _linearize(state, tracks, scale)
-    starts = _point_starts(tracks, len(state.points))
-    matrix, _, _ = _reduce(normal, state, tracks, starts, 1e-10, DTYPE)
-    # Fix where the world is and how big it is: the first camera, and the longest travel from it.
-    travel = state.center - state.center[0]
-    farthest = int(travel.norm(dim=-1).argmax())
-    held = 6 * farthest + 3 + int(travel[farthest].abs().argmax())
-    free = [index for index in range(6, len(matrix)) if index != held]
-    matrix = matrix[free][:, free]
-    # Parameters differ by many orders of magnitude: invert with a unit diagonal.
-    size = matrix.diagonal().clamp_min(1e-12).sqrt()
-    values, vectors = torch.linalg.eigh(matrix / size[:, None] / size)
-    variance = (vectors[-1] ** 2 / values.clamp_min(1e-14)).sum() / size[-1] ** 2
-    return noise * float(variance.sqrt() / state.focal)
-
-
 def adjust(
     state: State,
     tracks: Tracks,

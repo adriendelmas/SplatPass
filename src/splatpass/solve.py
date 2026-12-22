@@ -2,12 +2,15 @@
 
 import logging
 import math
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
 from torch import Tensor
 
-from splatpass.bundle import DTYPE, State, adjust, focal_uncertainty, sum_by
+from splatpass.bundle import DTYPE, State, adjust, sum_by
 from splatpass.scene import Cameras, Tracks
 
 log = logging.getLogger(__name__)
@@ -22,16 +25,21 @@ FOCAL_GUESSES = (0.7, 1.4, 2.8)
 SCREEN_POINTS = 500
 FINALISTS = 3
 """First guesses that are solved in full after all were screened on few points."""
-MAX_FOCAL_UNCERTAINTY = 0.05
-"""Largest standard deviation of a measured focal length, as a share of it."""
+LENS_STEP = 1.15
+"""Ratio between the focal lengths that are tried around the one found."""
+LENS_TOLERANCE = 0.02
+"""A lens explains the shot about as well as the one found while the median error grows by less
+than this share."""
+WIDE_LENS_RANGE = 0.1
+"""The user is warned when the lenses that explain the shot span more than this share."""
 MAX_FOCAL = 4.0
 """Longest measured lens, in picture widths.
 
-The uncertainty is read around the solution, so it cannot see a false one far from the truth.
-Lenses of 8 picture widths gave such solutions, with a small announced uncertainty.
+The range of lenses is read around the solution, so it cannot see a false one far from the truth.
+Lenses of 8 picture widths gave such solutions.
 """
 MIN_NOISE_PX = 0.1
-"""No feature is placed better than this; keeps the uncertainty honest on a very clean fit."""
+"""No feature is placed better than this; on a very clean fit, errors are compared with it."""
 SCENE_RADIUS = 30.0
 """Median distance from the cameras to the points, in world units, after the solve.
 
@@ -348,6 +356,51 @@ def _lens_advice(found: float, width: int) -> str:
     )
 
 
+def _lens_range(state: State, tracks: Tracks, unit: float) -> tuple[float, float]:
+    """Shortest and longest focal lengths that explain the tracks about as well as the one found.
+
+    Errors of real tracks go together, so the shape of the fit around the solution says far too
+    little. The shot is solved again with the lens held further and further on each side.
+    """
+    found = float(state.focal)
+    best = float(state.errors(tracks)[0].median())
+    limits = []
+    for step in (1 / LENS_STEP, LENS_STEP):
+        held, reach = replace(state, focal_held=True), 0.0
+        for number in range(1, 5):
+            held, _ = adjust(replace(held, focal=held.focal * step), tracks, (unit,), 100)
+            error = float(held.errors(tracks)[0].median())
+            rise = (error - best) / max(best, MIN_NOISE_PX * unit)
+            if rise > LENS_TOLERANCE:
+                # The rise grows as the square of the distance: where it crossed the tolerance.
+                reach = max(reach, number * math.sqrt(LENS_TOLERANCE / rise))
+                break
+            reach = number
+        limits.append(found * step**reach)
+    return limits[0], limits[1]
+
+
+@contextmanager
+def _repeatable() -> Iterator[None]:
+    """Make the same tracks give the same camera on every run.
+
+    A GPU adds up the normal equations in any order. Where the fit barely tells the lens, that
+    rounding is enough to move it.
+    """
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        # A few operations have no repeatable form. PyTorch warns at each of their calls, though
+        # their results here do not change from run to run.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"(?s).*[Dd]eterministic.*")
+            yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
+@_repeatable()
 def solve(
     tracks: Tracks,
     frames: int,
@@ -401,14 +454,15 @@ def solve(
                 f"the camera solve cannot be trusted: the lens found is longer than "
                 f"{MAX_FOCAL:g} picture widths. {_lens_advice(found, width)}"
             )
-        noise = max(median / 1.177, MIN_NOISE_PX) * unit  # 1.177: median of a 2D normal error
-        doubt = focal_uncertainty(state, fitted, unit, noise)
-        log.info("focal uncertainty %.1f %%", 100 * doubt)
-        if doubt > MAX_FOCAL_UNCERTAINTY:
-            raise ValueError(
-                f"the shot does not tell the focal length: it is uncertain by {100 * doubt:.0f} % "
-                f"({100 * MAX_FOCAL_UNCERTAINTY:.0f} % allowed). A camera that travels without "
-                f"turning does that. {_lens_advice(found, width)}"
+        low, high = _lens_range(state, fitted, unit)
+        log.info("lenses that explain the shot: %.0f to %.0f px", low, high)
+        if high / low > 1 + WIDE_LENS_RANGE:
+            log.warning(
+                "the shot tells the focal length poorly: %.0f to %.0f px explain it about as well, "
+                "a horizontal angle of view of %.0f to %.0f degrees. A camera that travels "
+                "without turning does that. %s",
+                *(low, high, _view_angle(high, width), _view_angle(low, width)),
+                _lens_advice(found, width),
             )
     axes = level_axes(state.rotation, pitch)
     middle = state.points.median(0).values

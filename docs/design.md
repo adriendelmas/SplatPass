@@ -60,6 +60,8 @@ Motion is an internal step, not an output: it only tells which splats to settle.
 ## Behaviour to guarantee
 
 - A camera that does not travel is refused, with the measured parallax in the message.
+- The range of focal lengths that explain the shot is logged, found by solving again with the lens held
+  on each side. A wide range is warned about, not refused: the best lens is used.
 - `Normal` is checked against the exact normal of the synthetic relief, by its median angle error.
 - A shot where nothing moves has no splat to settle: motion is compared with a floor in pixels.
 - `WorldP`, `Depth`, `ST` and the camera agree with each other, checked by projecting one into the other.
@@ -70,5 +72,6 @@ Motion is an internal step, not an output: it only tells which splats to settle.
 ## Known limits
 
 - One shot, no cut. No lens distortion.
+- The lens range does not show what the model cannot fit, such as a distorted picture.
 - Up is a guess unless the camera pans; an option gives the pitch of the camera.
 - The depth of moving things is that of their surroundings, not measured.

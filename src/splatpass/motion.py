@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 import torch
 from torch import Tensor
-from torch.nn.functional import avg_pool2d, conv2d, grid_sample, interpolate, pad
+from torch.nn.functional import avg_pool2d, conv2d, grid_sample, interpolate, max_pool2d, pad
 
 from splatpass.render import draw
 from splatpass.scene import Cameras, Splats
@@ -27,6 +27,16 @@ MIN_MOTION_PX = 0.5
 """Motion counted, in pixels per frame at 1080p. What is slower is taken for noise, and so is faint
 see-through dust. A few still splats pass it, from the small errors of the depth and of the flow:
 that costs less than a missed one, since the settle step lays it back about where it already is."""
+SLOW_MOTION_PX = 0.2
+"""Slower dust, down to this, counts where it touches what is faster than `MIN_MOTION_PX`. This is
+close to the noise, so it only counts in an area that is largely fast."""
+FAST_SHARE = 0.36
+"""Least share of fast pixels in a moving area. On synthetic shots, noise gave areas up to 0.34
+and a sliding surface 0.38 and more."""
+FAST_PIXELS = 50
+"""A slow area counts with more fast pixels than this, in a 1080p picture: fewer are noise."""
+EVERY = 6
+"""Frames between two frames in which slow areas are looked at."""
 WINDOW = 24
 """The motion of a splat is its fastest mean over about this many frames, so that a short passage
 is not lost in a long shot."""
@@ -34,7 +44,7 @@ LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32) / 65535
 
 
 def find_moving(frames: Iterable[np.ndarray], cameras: Cameras, splats: Splats) -> Tensor:
-    """Tell which splats move: those faster than `MIN_MOTION_PX`.
+    """Tell which splats move: those faster than `MIN_MOTION_PX`, and the slower ones around them.
 
     Args:
         frames: Height x width x 3 arrays of 16 bit RGB, one per camera, in order.
@@ -47,21 +57,72 @@ def find_moving(frames: Iterable[np.ndarray], cameras: Cameras, splats: Splats) 
     Raises:
         ValueError: There is not one frame per camera.
     """
-    moving = _speeds(frames, cameras, splats) > MIN_MOTION_PX
+    speeds = _speeds(frames, cameras, splats)
+    moving = speeds > MIN_MOTION_PX
+    moving |= _slow_beside_fast(cameras, splats, speeds)
     log.info("motion: %d of %d splats move", int(moving.sum()), len(splats))
     return moving
 
 
-def _speeds(frames: Iterable[np.ndarray], cameras: Cameras, splats: Splats) -> Tensor:
-    """Speed of every splat, in pixels per frame at 1080p."""
+def _slow_beside_fast(cameras: Cameras, splats: Splats, speeds: Tensor) -> Tensor:
+    """Slow splats that are part of a moving area in most of the frames that see them.
+
+    The edge of a plume of dust, or its slow part, moves too little to be told from noise on its
+    own. It counts where it is joined to what clearly moves.
+    """
+    small = _small(cameras)
+    slow = speeds > SLOW_MOTION_PX
+    least = FAST_PIXELS * small.width * small.height / (1920 * 1080)
+    seen = torch.zeros_like(speeds)
+    taken = torch.zeros_like(speeds)
+    for frame in range(0, len(cameras), EVERY):
+        image = draw(splats, small, frame, speeds[:, None])[0][..., 0]
+        area = _joined_to_fast(image > SLOW_MOTION_PX, image > MIN_MOTION_PX, least)
+        pixel, depth = small.project(frame, splats.means.to(small.center))
+        column, row = pixel.floor().long().unbind(1)
+        inside = (depth > 0) & (column >= 0) & (column < small.width)
+        inside &= (row >= 0) & (row < small.height)
+        row, column = row.clamp(0, small.height - 1), column.clamp(0, small.width - 1)
+        seen += inside
+        taken += inside & area[row, column]
+    return slow & (taken > seen / 2)
+
+
+def _joined_to_fast(slow: Tensor, fast: Tensor, least: float) -> Tensor:
+    """The connected areas of `slow` with more than `least` and `FAST_SHARE` of `fast` pixels."""
+    # Every area takes the largest pixel number in it: from neighbour to neighbour, and by jumping
+    # to what that pixel holds, which crosses a large area in few steps.
+    number = torch.arange(1, slow.numel() + 1, device=slow.device).view_as(slow)
+    label = torch.where(slow, number, 0)
+    while True:
+        grown = max_pool2d(label[None].float(), 3, stride=1, padding=1)[0].long() * slow
+        jumped = torch.where(slow, grown.flatten()[(grown - 1).clamp_min(0)], 0)
+        if torch.equal(jumped, label):
+            break
+        label = jumped
+    size = torch.bincount(label[slow], minlength=slow.numel() + 1)
+    count = torch.bincount(label[fast & slow], minlength=slow.numel() + 1)
+    kept = (count > least) & (count >= FAST_SHARE * size)
+    kept[0] = False
+    return kept[label]
+
+
+def _small(cameras: Cameras) -> Cameras:
+    """The cameras of the reduced pictures."""
     scale = min(1.0, SHORT_SIDE / min(cameras.width, cameras.height))
     width, height = round(cameras.width * scale), round(cameras.height * scale)
+    focal = cameras.focal * width / cameras.width
+    return Cameras(width, height, focal, cameras.rotation, cameras.center)
+
+
+def _speeds(frames: Iterable[np.ndarray], cameras: Cameras, splats: Splats) -> Tensor:
+    """Speed of every splat, in pixels per frame at 1080p."""
+    small = _small(cameras)
+    width, height = small.width, small.height
     images = [_reduced(frame, width, height) for frame in frames]
     count = len(cameras)
     if len(images) != count:
         raise ValueError(f"{len(images)} frames for {count} cameras")
-    focal = cameras.focal * width / cameras.width
-    small = Cameras(width, height, focal, cameras.rotation, cameras.center)
     at_1080p = 1080 / min(width, height)
     device = splats.means.device
     windows = max(1, count // WINDOW)

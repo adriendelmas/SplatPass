@@ -1,4 +1,6 @@
+import logging
 import math
+import re
 
 import pytest
 import torch
@@ -52,12 +54,13 @@ def _up_error(solved: Tensor, true: Tensor) -> float:
     return float(torch.rad2deg(torch.arccos(cosine)).max())
 
 
-def test_noisy_tracks_give_the_camera_and_the_up_axis() -> None:
+def test_noisy_tracks_give_the_camera_and_the_up_axis(caplog: pytest.LogCaptureFixture) -> None:
     rotation, center, tracks = _shot(pan=30, travel=1.2)
     cameras, points, fitted = solve(tracks, FRAMES, WIDTH, HEIGHT)
     assert abs(cameras.focal / FOCAL - 1) < 0.01
     assert _path_error(cameras.center, center) < 0.01
     assert _up_error(cameras.rotation, rotation) < 1
+    assert "tells the focal length poorly" not in caplog.text
     pixel, _ = cameras.project(0, points[fitted.point[fitted.frame == 0]])
     assert (pixel - fitted.xy[fitted.frame == 0]).norm(dim=-1).median() < 1
 
@@ -99,17 +102,42 @@ def test_the_solve_runs_on_the_gpu() -> None:
     assert abs(cameras.focal / FOCAL - 1) < 0.01
     assert _path_error(cameras.center.cpu(), center) < 0.01
     assert _up_error(cameras.rotation.cpu(), rotation) < 1
+    again = solve(moved, FRAMES, WIDTH, HEIGHT)[0]
+    assert again.focal == cameras.focal
+    assert torch.equal(again.center, cameras.center)
 
 
-def test_without_a_turn_the_lens_must_be_given() -> None:
+def _lens_range(log: str) -> tuple[float, float]:
+    found = re.search(r"lenses that explain the shot: (\d+) to (\d+) px", log)
+    assert found
+    return float(found[1]), float(found[2])
+
+
+def test_drifting_tracks_leave_the_true_lens_in_the_range(caplog: pytest.LogCaptureFixture) -> None:
+    # Each track slides its own way, so its errors go together: the fit looks far surer of the lens
+    # than it is. Here it is 18 % off.
+    caplog.set_level(logging.INFO)
+    rotation, center = _path(pan=6, travel=1.2)
+    tracks, _ = see(rotation, center, ground_points(POINTS), noise=0.3, wrong=0.02)
+    count = int(tracks.point.max()) + 1
+    random = torch.Generator().manual_seed(2)
+    way = torch.randn(count, 2, dtype=torch.float64, generator=random)
+    slide = 8 * way[tracks.point] * (tracks.frame / FRAMES - 0.5)[:, None]
+    solve(Tracks(tracks.frame, tracks.point, tracks.xy + slide), FRAMES, WIDTH, HEIGHT, PITCH)
+    low, high = _lens_range(caplog.text)
+    assert low < FOCAL < high
+    assert "tells the focal length poorly" in caplog.text
+
+
+def test_without_a_turn_the_lens_is_poorly_told(caplog: pytest.LogCaptureFixture) -> None:
     rotation, center = _path(pan=0, travel=1.2)
     points = ground_points(POINTS)
     tracks, seen = see(rotation, center, points, noise=0.5, wrong=0.05)
-    with pytest.raises(
-        ValueError,
-        match=r"does not tell the focal length.*angle of view of \d+ degrees.*1663 for 60",
-    ):
-        solve(tracks, FRAMES, WIDTH, HEIGHT)
+    caplog.set_level(logging.INFO)
+    solve(tracks, FRAMES, WIDTH, HEIGHT, PITCH)
+    low, high = _lens_range(caplog.text)
+    assert low < FOCAL < high
+    assert re.search(r"poorly.*angle of view of \d+ degrees.*1663 for 60", caplog.text)
     cameras, solved, _ = solve(tracks, FRAMES, WIDTH, HEIGHT, PITCH, focal=FOCAL)
     assert cameras.focal == FOCAL
     assert _path_error(cameras.center, center) < 0.01
