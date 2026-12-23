@@ -18,8 +18,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from splatpass.popsift import cache_folder
 from splatpass.render import draw
 from splatpass.scene import Cameras, Splats
+from splatpass.toolchain import compile_gsplat
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +71,7 @@ def write_regions(
     Raises:
         ValueError: There is not one frame per camera.
     """
+    compile_gsplat(cache_folder())
     folder.mkdir(parents=True, exist_ok=True)
     count = len(cameras)
     held: dict[int, tuple[Tensor, ...]] = {}

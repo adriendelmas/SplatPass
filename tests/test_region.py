@@ -28,6 +28,7 @@ def measured(request, tmp_path, monkeypatch):
         return None, depth, torch.ones_like(depth), {}
 
     monkeypatch.setattr(region, "draw", draw)
+    monkeypatch.setattr(region, "compile_gsplat", lambda _: None)
     region.write_regions(_pictures(shot), cameras, splats, tmp_path)
     frames = [torch.load(region.frame_file(tmp_path, i), weights_only=True) for i in range(12)]
     return request.param, shot, frames  # one tuple per case
